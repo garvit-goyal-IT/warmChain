@@ -1,0 +1,17 @@
+* { box-sizing: border-box; }
+body { margin: 0; font-family: system-ui, sans-serif; background: #f3f6fb; color: #1b2430; }
+.app { max-width: 640px; margin: 0 auto; padding: 16px; }
+h1 { margin: 8px 0 0; color: #b4470f; }
+.sub { margin: 4px 0 16px; color: #5b6675; }
+.card { background: #fff; border-radius: 12px; padding: 16px; margin-bottom: 16px; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+form, .row { display: flex; flex-wrap: wrap; gap: 8px; }
+input, select { flex: 1 1 160px; padding: 10px; border: 1px solid #c8d0dc; border-radius: 8px; font-size: 16px; }
+button { padding: 10px 16px; border: 0; border-radius: 8px; background: #b4470f; color: #fff; font-size: 16px; cursor: pointer; }
+button:hover { background: #913a0c; }
+.error { background: #fde8e8; color: #9b1c1c; padding: 10px; border-radius: 8px; }
+.needs { list-style: none; padding: 0; margin: 12px 0 0; }
+.need { padding: 12px; margin-bottom: 8px; border-radius: 8px; border-left: 6px solid #9aa5b4; background: #f7f9fc; }
+.need.high { border-left-color: #c81e1e; }
+.need.medium { border-left-color: #d97706; }
+.need.low { border-left-color: #2f855a; }
+.meta { display: block; margin-top: 4px; font-size: 14px; color: #5b6675; }
