@@ -1,6 +1,3 @@
-// WarmChain API - Day 2: needs, race-proof reservations, confirmation, expiry.
-// One Lambda handles every route (simple for a solo hackathon).
-// Runtime: Node.js (ES modules). The AWS SDK v3 is already included in the Lambda runtime.
 
 import { DynamoDBClient } from "@aws-sdk/client-dynamodb";
 import {
@@ -15,7 +12,7 @@ import { randomUUID } from "node:crypto";
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}));
 const NEEDS = process.env.TABLE_NEEDS || "WarmChainNeeds";
 const RESERVATIONS = process.env.TABLE_RESERVATIONS || "WarmChainReservations";
-// How long a donor has to confirm. Set RESERVATION_MINUTES=1 for a quick demo.
+// How long a donor has to confirm.
 const HOLD_MINUTES = Number(process.env.RESERVATION_MINUTES || 30);
 const URGENCIES = ["low", "medium", "high"];
 
@@ -45,7 +42,7 @@ const isCancelled = (err) => err?.name === "TransactionCanceledException";
 
 export const handler = async (event) => {
   try {
-    // Scheduled trigger (EventBridge) sends {"task":"expire"}.
+   
     if (event.task === "expire") {
       const released = await releaseExpired();
       console.log(`Released ${released} expired reservation(s)`);
@@ -87,7 +84,7 @@ async function createNeed(input) {
   const urgency = String(input.urgency || "").trim();
   const qtyNeeded = Number(input.qtyNeeded);
 
-  // Never trust the browser: validate everything on the server.
+
   if (!shelterName || shelterName.length > 80)
     return reply(400, { error: "shelterName is required (max 80 chars)" });
   if (!item || item.length > 80)
@@ -106,8 +103,8 @@ async function createNeed(input) {
     pincode,
     urgency,
     qtyNeeded,
-    qtyReserved: 0, // items held by donors (pending + confirmed)
-    qtyReceived: 0, // items donors have confirmed
+    qtyReserved: 0, 
+    qtyReceived: 0,
     status: "OPEN",
     createdAt: new Date().toISOString(),
   };
@@ -117,10 +114,8 @@ async function createNeed(input) {
 }
 
 async function listNeeds(query) {
-  await releaseExpired(); // give back items from reservations that timed out
-
-  // Scan reads the whole table. Fine for a demo with sample data;
-  // mention in your writeup that a pincode index would replace it at scale.
+  await releaseExpired(); 
+  
   const params = { TableName: NEEDS };
   if (query.pincode) {
     params.FilterExpression = "pincode = :p";
@@ -170,15 +165,6 @@ async function reserve(needId, input) {
   };
 
   try {
-    // One all-or-nothing transaction:
-    //  1) add qty to the need's qtyReserved, BUT ONLY IF enough is still free
-    //  2) create the reservation record
-    // If two donors race for the last items, DynamoDB lets only one pass the
-    // condition. The other transaction is cancelled and nothing changes.
-    //
-    // DynamoDB conditions can't do arithmetic, so we compute the limit here:
-    // "qtyReserved + qty <= qtyNeeded" becomes "qtyReserved <= qtyNeeded - qty".
-    // (qtyNeeded never changes, so this is safe.)
     await db.send(
       new TransactWriteCommand({
         TransactItems: [
@@ -285,9 +271,6 @@ async function listReservations(query) {
   return reply(200, items);
 }
 
-// Give back items held by reservations nobody confirmed in time.
-// Runs on a schedule (EventBridge) AND at the start of key requests,
-// so the numbers are correct even if the schedule is late.
 async function releaseExpired() {
   const nowIso = new Date().toISOString();
   const result = await db.send(
