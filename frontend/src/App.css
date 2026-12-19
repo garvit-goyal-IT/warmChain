@@ -23,3 +23,7 @@ button:hover { background: #913a0c; }
 .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; background: #e3e8f0; font-size: 12px; font-weight: 600; }
 .actions { display: flex; gap: 8px; margin-top: 10px; }
 .actions input { flex: 0 0 90px; }
+.stats { display: flex; gap: 8px; margin-bottom: 16px; }
+.stats div { flex: 1; background: #fff; border-radius: 12px; padding: 12px 8px; text-align: center; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+.stats b { display: block; font-size: 28px; color: #b4470f; }
+.stats span { font-size: 13px; color: #5b6675; }

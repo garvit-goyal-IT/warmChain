@@ -151,6 +151,14 @@ export default function App() {
     loadReservations();
   }
 
+  // Impact numbers for the banner, worked out from the needs on screen.
+  const confirmedItems = needs.reduce((sum, n) => sum + (n.qtyReceived || 0), 0);
+  const heldItems = needs.reduce(
+    (sum, n) => sum + Math.max(0, (n.qtyReserved || 0) - (n.qtyReceived || 0)),
+    0
+  );
+  const metNeeds = needs.filter((n) => (n.qtyReceived || 0) >= n.qtyNeeded).length;
+
   return (
     <main className="app">
       <h1>WarmChain</h1>
@@ -159,6 +167,21 @@ export default function App() {
       {message && (
         <p className={message.type === "ok" ? "ok" : "error"}>{message.text}</p>
       )}
+
+      <section className="stats">
+        <div>
+          <b>{confirmedItems}</b>
+          <span>items donated</span>
+        </div>
+        <div>
+          <b>{heldItems}</b>
+          <span>on hold</span>
+        </div>
+        <div>
+          <b>{metNeeds}</b>
+          <span>needs fully met</span>
+        </div>
+      </section>
 
       <section className="card">
         <h2>Shelter: post a need</h2>

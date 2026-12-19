@@ -7,13 +7,18 @@ import {
   ScanCommand,
   TransactWriteCommand,
 } from "@aws-sdk/lib-dynamodb";
+import { SNSClient, PublishCommand } from "@aws-sdk/client-sns";
 import { randomUUID } from "node:crypto";
 
 const db = DynamoDBDocumentClient.from(new DynamoDBClient({}));
+const sns = new SNSClient({});
+
 const NEEDS = process.env.TABLE_NEEDS || "WarmChainNeeds";
 const RESERVATIONS = process.env.TABLE_RESERVATIONS || "WarmChainReservations";
-// How long a donor has to confirm.
+
 const HOLD_MINUTES = Number(process.env.RESERVATION_MINUTES || 30);
+
+const ALERTS_TOPIC = process.env.ALERTS_TOPIC_ARN;
 const URGENCIES = ["low", "medium", "high"];
 
 class HttpError extends Error {
@@ -23,7 +28,7 @@ class HttpError extends Error {
   }
 }
 
-// CORS headers are set on API Gateway, not here.
+
 const reply = (statusCode, body) => ({
   statusCode,
   headers: { "Content-Type": "application/json" },
@@ -38,11 +43,50 @@ function parseBody(event) {
   }
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const isCancelled = (err) => err?.name === "TransactionCanceledException";
+
+
+function conditionFailed(err) {
+  const reasons = err.CancellationReasons;
+  if (!Array.isArray(reasons)) return true; 
+  return reasons.some((r) => r?.Code === "ConditionalCheckFailed");
+}
+
+
+async function transact(items, attempts = 6) {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      await db.send(new TransactWriteCommand({ TransactItems: items }));
+      return "ok";
+    } catch (err) {
+      if (!isCancelled(err)) throw err;
+      if (conditionFailed(err)) return "conditionFailed";
+      await sleep(30 + Math.random() * 120 * attempt);
+    }
+  }
+  return "busy";
+}
+
+
+async function notify(subject, message) {
+  if (!ALERTS_TOPIC) return;
+  try {
+    await sns.send(
+      new PublishCommand({
+        TopicArn: ALERTS_TOPIC,
+        Subject: subject.slice(0, 100),
+        Message: message,
+      })
+    );
+  } catch (err) {
+    console.error("Notification failed (ignored)", err);
+  }
+}
 
 export const handler = async (event) => {
   try {
-   
+
     if (event.task === "expire") {
       const released = await releaseExpired();
       console.log(`Released ${released} expired reservation(s)`);
@@ -53,7 +97,7 @@ export const handler = async (event) => {
     const path = event.rawPath;
     const query = event.queryStringParameters || {};
 
-    if (method === "OPTIONS") return reply(200, {}); // preflight safety net
+    if (method === "OPTIONS") return reply(200, {});
 
     if (method === "GET" && path === "/needs") return await listNeeds(query);
     if (method === "POST" && path === "/needs")
@@ -84,7 +128,7 @@ async function createNeed(input) {
   const urgency = String(input.urgency || "").trim();
   const qtyNeeded = Number(input.qtyNeeded);
 
-
+ 
   if (!shelterName || shelterName.length > 80)
     return reply(400, { error: "shelterName is required (max 80 chars)" });
   if (!item || item.length > 80)
@@ -104,7 +148,7 @@ async function createNeed(input) {
     urgency,
     qtyNeeded,
     qtyReserved: 0, 
-    qtyReceived: 0,
+    qtyReceived: 0, 
     status: "OPEN",
     createdAt: new Date().toISOString(),
   };
@@ -114,8 +158,8 @@ async function createNeed(input) {
 }
 
 async function listNeeds(query) {
-  await releaseExpired(); 
-  
+  await releaseExpired(); // give back items from reservations that timed out
+
   const params = { TableName: NEEDS };
   if (query.pincode) {
     params.FilterExpression = "pincode = :p";
@@ -133,7 +177,6 @@ async function listNeeds(query) {
 
 // ---------- Reservations ----------
 
-// THE CORE: reserve `qty` items without ever over-claiming.
 async function reserve(needId, input) {
   const donorName = String(input.donorName || "").trim();
   const qty = Number(input.qty);
@@ -142,7 +185,7 @@ async function reserve(needId, input) {
   if (!Number.isInteger(qty) || qty < 1)
     return reply(400, { error: "qty must be a whole number of at least 1" });
 
-  await releaseExpired(); // free up expired holds first
+  await releaseExpired(); 
 
   const { Item: need } = await db.send(
     new GetCommand({ TableName: NEEDS, Key: { needId } })
@@ -164,48 +207,44 @@ async function reserve(needId, input) {
     expiresAt: new Date(now.getTime() + HOLD_MINUTES * 60 * 1000).toISOString(),
   };
 
-  try {
-    await db.send(
-      new TransactWriteCommand({
-        TransactItems: [
-          {
-            Update: {
-              TableName: NEEDS,
-              Key: { needId },
-              UpdateExpression:
-                "SET qtyReserved = if_not_exists(qtyReserved, :zero) + :qty",
-              ConditionExpression:
-                "attribute_not_exists(qtyReserved) OR qtyReserved <= :limit",
-              ExpressionAttributeValues: {
-                ":zero": 0,
-                ":qty": qty,
-                ":limit": need.qtyNeeded - qty,
-              },
-            },
-          },
-          {
-            Put: {
-              TableName: RESERVATIONS,
-              Item: reservation,
-              ConditionExpression: "attribute_not_exists(reservationId)",
-            },
-          },
-        ],
-      })
-    );
-  } catch (err) {
-    if (isCancelled(err))
-      return reply(409, {
-        error:
-          "Someone else just claimed these items. Refresh and try a smaller quantity.",
-      });
-    throw err;
-  }
+
+  const outcome = await transact([
+    {
+      Update: {
+        TableName: NEEDS,
+        Key: { needId },
+        UpdateExpression:
+          "SET qtyReserved = if_not_exists(qtyReserved, :zero) + :qty",
+        ConditionExpression:
+          "attribute_not_exists(qtyReserved) OR qtyReserved <= :limit",
+        ExpressionAttributeValues: {
+          ":zero": 0,
+          ":qty": qty,
+          ":limit": need.qtyNeeded - qty,
+        },
+      },
+    },
+    {
+      Put: {
+        TableName: RESERVATIONS,
+        Item: reservation,
+        ConditionExpression: "attribute_not_exists(reservationId)",
+      },
+    },
+  ]);
+
+  if (outcome === "conditionFailed")
+    return reply(409, {
+      error:
+        "Someone else just claimed these items. Refresh and try a smaller quantity.",
+    });
+  if (outcome === "busy")
+    return reply(503, { error: "Very busy right now. Please try again." });
 
   return reply(201, reservation);
 }
 
-// Donor confirms before the hold runs out.
+
 async function confirm(reservationId) {
   const { Item: r } = await db.send(
     new GetCommand({ TableName: RESERVATIONS, Key: { reservationId } })
@@ -213,45 +252,46 @@ async function confirm(reservationId) {
   if (!r) return reply(404, { error: "Reservation not found" });
 
   const nowIso = new Date().toISOString();
-  try {
-    await db.send(
-      new TransactWriteCommand({
-        TransactItems: [
-          {
-            Update: {
-              TableName: RESERVATIONS,
-              Key: { reservationId },
-              UpdateExpression: "SET #s = :confirmed, confirmedAt = :now",
-              // Only a still-pending, not-yet-expired reservation can be confirmed.
-              // This also makes a double click harmless.
-              ConditionExpression: "#s = :pending AND expiresAt > :now",
-              ExpressionAttributeNames: { "#s": "status" },
-              ExpressionAttributeValues: {
-                ":confirmed": "CONFIRMED",
-                ":pending": "PENDING",
-                ":now": nowIso,
-              },
-            },
+  const outcome = await transact(
+    [
+      {
+        Update: {
+          TableName: RESERVATIONS,
+          Key: { reservationId },
+          UpdateExpression: "SET #s = :confirmed, confirmedAt = :now",
+          ConditionExpression: "#s = :pending AND expiresAt > :now",
+          ExpressionAttributeNames: { "#s": "status" },
+          ExpressionAttributeValues: {
+            ":confirmed": "CONFIRMED",
+            ":pending": "PENDING",
+            ":now": nowIso,
           },
-          {
-            Update: {
-              TableName: NEEDS,
-              Key: { needId: r.needId },
-              UpdateExpression:
-                "SET qtyReceived = if_not_exists(qtyReceived, :zero) + :qty",
-              ExpressionAttributeValues: { ":zero": 0, ":qty": r.qty },
-            },
-          },
-        ],
-      })
-    );
-  } catch (err) {
-    if (isCancelled(err))
-      return reply(409, {
-        error: "This reservation has expired or was already confirmed.",
-      });
-    throw err;
-  }
+        },
+      },
+      {
+        Update: {
+          TableName: NEEDS,
+          Key: { needId: r.needId },
+          UpdateExpression:
+            "SET qtyReceived = if_not_exists(qtyReceived, :zero) + :qty",
+          ExpressionAttributeValues: { ":zero": 0, ":qty": r.qty },
+        },
+      },
+    ],
+    3
+  );
+
+  if (outcome === "conditionFailed")
+    return reply(409, {
+      error: "This reservation has expired or was already confirmed.",
+    });
+  if (outcome === "busy")
+    return reply(503, { error: "Very busy right now. Please try again." });
+
+  await notify(
+    "WarmChain: donation confirmed",
+    `${r.donorName} confirmed ${r.qty} x ${r.item} for ${r.shelterName}.`
+  );
 
   return reply(200, { ...r, status: "CONFIRMED", confirmedAt: nowIso });
 }
@@ -271,6 +311,7 @@ async function listReservations(query) {
   return reply(200, items);
 }
 
+
 async function releaseExpired() {
   const nowIso = new Date().toISOString();
   const result = await db.send(
@@ -284,39 +325,33 @@ async function releaseExpired() {
 
   let released = 0;
   for (const r of result.Items || []) {
-    try {
-      await db.send(
-        new TransactWriteCommand({
-          TransactItems: [
-            {
-              Update: {
-                TableName: RESERVATIONS,
-                Key: { reservationId: r.reservationId },
-                UpdateExpression: "SET #s = :expired",
-                // If it was confirmed or released in the meantime, do nothing.
-                ConditionExpression: "#s = :pending",
-                ExpressionAttributeNames: { "#s": "status" },
-                ExpressionAttributeValues: {
-                  ":expired": "EXPIRED",
-                  ":pending": "PENDING",
-                },
-              },
+    const outcome = await transact(
+      [
+        {
+          Update: {
+            TableName: RESERVATIONS,
+            Key: { reservationId: r.reservationId },
+            UpdateExpression: "SET #s = :expired",
+            ConditionExpression: "#s = :pending",
+            ExpressionAttributeNames: { "#s": "status" },
+            ExpressionAttributeValues: {
+              ":expired": "EXPIRED",
+              ":pending": "PENDING",
             },
-            {
-              Update: {
-                TableName: NEEDS,
-                Key: { needId: r.needId },
-                UpdateExpression: "SET qtyReserved = qtyReserved - :qty",
-                ExpressionAttributeValues: { ":qty": r.qty },
-              },
-            },
-          ],
-        })
-      );
-      released++;
-    } catch (err) {
-      if (!isCancelled(err)) throw err; // someone else already handled it
-    }
+          },
+        },
+        {
+          Update: {
+            TableName: NEEDS,
+            Key: { needId: r.needId },
+            UpdateExpression: "SET qtyReserved = qtyReserved - :qty",
+            ExpressionAttributeValues: { ":qty": r.qty },
+          },
+        },
+      ],
+      2
+    );
+    if (outcome === "ok") released++;
   }
   return released;
 }
